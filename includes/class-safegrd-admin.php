@@ -191,7 +191,7 @@ final class SafeGrd_Admin {
 			<p>Sign in to SafeGrd, or create a free account, in the tab that opens.</p>
 			<?php echo wp_kses_post( self::free_plan() ); ?>
 			<fieldset class="safegrd-custody">
-				<legend>Who keeps the encryption key</legend>
+				<legend>How your key is managed</legend>
 				<label>
 					<input type="radio" name="safegrd_custody" value="safegrd" checked>
 					<strong>SafeGrd-managed key</strong>
@@ -279,7 +279,7 @@ final class SafeGrd_Admin {
 					<h2>Storage</h2>
 					<div class="safegrd-meter" id="safegrd-meter" hidden><span></span></div>
 					<p id="safegrd-storage">Asking SafeGrd...</p>
-					<p class="description">SafeGrd-hosted storage, locked against deletion: Object Lock in compliance mode keeps each backup until its date, and no one can delete it sooner.</p>
+					<p class="description" id="safegrd-storage-where"></p>
 					<p>
 						<?php if ( 'safegrd' === $custody ) : ?>
 							<strong>SafeGrd-managed key.</strong> SafeGrd keeps your key sealed and releases it only to your enrolled hosts, so you can restore even after losing this site.
@@ -291,7 +291,7 @@ final class SafeGrd_Admin {
 			</div>
 			<div class="safegrd-card">
 				<h2>Recent backups</h2>
-				<p class="description">The first backup of each month uploads every file. Later ones upload only what changed since, so they are small. On the free plan each backup is a full copy instead, kept on its own. Every backup is a full restore point.</p>
+				<p class="description">The first backup of each month uploads every file. Later ones upload only what changed since, so they are small. In hosted storage on the free plan each backup is a full copy instead, kept on its own. Every backup is a full restore point.</p>
 				<div id="safegrd-snapshots"><p class="description">Asking SafeGrd...</p></div>
 			</div>
 		</div>
@@ -415,36 +415,13 @@ final class SafeGrd_Admin {
 	}
 
 	/**
-	 * What the free plan includes, in the server's own words: the catalogue
-	 * is the server's, so this page never disagrees with what it enforces.
-	 * Nothing when the server cannot be reached, and nothing is asked of it
-	 * until the site is connected: the first request to SafeGrd is the one
-	 * the administrator starts with Connect.
+	 * Where the plans are. The Connect card shows only before the site is
+	 * connected, and nothing is asked of SafeGrd until then: the first request
+	 * to it is the one the administrator starts with Connect. So the card
+	 * links to the pricing page, which renders from the server's catalogue.
 	 */
 	private static function free_plan() {
-		if ( ! SafeGrd_Settings::connected() ) {
-			return '<p>What the free plan and each paid plan include: <a href="https://safegrd.dev/pricing" target="_blank" rel="noopener">safegrd.dev/pricing</a>.</p>';
-		}
-		$plans = get_transient( 'safegrd_plans' );
-		if ( ! is_array( $plans ) ) {
-			$r = ( new SafeGrd_Client( SafeGrd_Settings::server_url() ) )->call( 'GET', '/api/v1/plans', null, 10 );
-			if ( is_wp_error( $r ) || empty( $r['plans'] ) ) {
-				return '';
-			}
-			$plans = $r['plans'];
-			set_transient( 'safegrd_plans', $plans, DAY_IN_SECONDS );
-		}
-		foreach ( $plans as $p ) {
-			if ( isset( $p['id'] ) && 'free' === $p['id'] ) {
-				return sprintf(
-					'<p>On the free plan: %s %s. Test restores: %s.</p>',
-					esc_html( $p['tagline'] ?? '' ),
-					esc_html( $p['backup_cadence'] ?? '' ),
-					esc_html( strtolower( $p['drill_cadence'] ?? '' ) )
-				);
-			}
-		}
-		return '';
+		return '<p>What the free plan and each paid plan include: <a href="https://safegrd.dev/pricing" target="_blank" rel="noopener">safegrd.dev/pricing</a>.</p>';
 	}
 
 	/**
@@ -873,6 +850,7 @@ final class SafeGrd_Admin {
 				$out['storage'] = 'SafeGrd did not answer: ' . $storage->get_error_message();
 			} else {
 				$out['storage']         = $storage['line'];
+				$out['storage_where']   = $storage['where'];
 				$out['storage_warning'] = $storage['warning'];
 				$out['storage_used']    = $storage['used'];
 				$out['storage_quota']   = $storage['quota'];
