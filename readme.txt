@@ -2,9 +2,9 @@
 Contributors: safegrd
 Tags: backup, database backup, restore, migration, cloud backup
 Requires at least: 6.2
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.1.13
+Stable tag: 0.1.14
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -25,10 +25,10 @@ There is a free plan. What each plan includes is on [safegrd.dev/pricing](https:
 * Back up the database, `wp-config.php`, `.htaccess` and `wp-content` daily or weekly, at the hour you choose.
 * Back up before a plugin, theme or core update, from wp-admin, WP-CLI or automatic updates. You turn it on under Settings.
 * See how old your last backup is on the Updates, Plugins and Themes screens, with Back up now.
-* WooCommerce orders and customers are included, read in one consistent snapshot with the rest of the database.
+* WooCommerce orders and customers are included, read in one consistent snapshot with the rest of the database. On a host that stops a request before a large database is read, see the FAQ below.
 * After the first backup, only what changed is uploaded.
 * Leave out large files by path or by name, such as `*.zip`.
-* Each backup is encrypted on your server before it leaves, and stored where it cannot be deleted before its lock date.
+* Each backup is encrypted on your server before it leaves. In SafeGrd-hosted storage, or your own bucket with Object Lock on, it cannot be deleted before its lock date.
 * Works on shared hosting that stops long requests. The plugin is PHP only and needs nothing installed beside WordPress.
 * Keep your current backup plugin while you try it. SafeGrd leaves other backup plugins' archives out of its backups.
 
@@ -56,7 +56,7 @@ Tools > SafeGrd shows the date and result of the last test restore. To get an al
 
 = Storage and keys =
 
-Backups go to SafeGrd-hosted storage, or to your own S3 bucket with Object Lock on. You choose how your key is managed when you connect:
+Backups go to SafeGrd-hosted storage, or to your own S3 bucket. In a bucket you set up without Object Lock, backups are not locked and stay until you or the bucket's lifecycle rules delete them. You choose how your key is managed when you connect:
 
 * **SafeGrd-managed key** (the default): SafeGrd keeps your key sealed and releases it only to your enrolled hosts, so you can restore even after losing this site.
 * **Customer-managed key**: only you can decrypt these backups. Keep a copy of the key somewhere safe, such as a password manager.
@@ -91,7 +91,15 @@ Yes. Install WordPress and this plugin on the new host, connect to the same acco
 
 = Where are the backups stored? =
 
-In SafeGrd-hosted storage, or in your own S3 bucket with Object Lock on. Either way they are encrypted on your server first.
+In SafeGrd-hosted storage, or in your own S3 bucket, with or without Object Lock. Either way they are encrypted on your server first.
+
+= My host stops long requests and my database is large. What happens? =
+
+The plugin first reads the whole database in one consistent snapshot. If the host stops that request, it reads the database table by table across several requests, and a large table a page of rows at a time. Each request reads its own snapshot, so tables are read at different moments. When that happens, the backup's log and Tools > SafeGrd say so.
+
+For one consistent snapshot of a large site, run the backup from your host's cron with WP-CLI, which has no time limit. The same message gives the line for your site, such as:
+
+`17 3 * * * cd /path/to/your/site && wp safegrd backup --quiet`
 
 = Does it back up multisite? =
 
@@ -111,6 +119,15 @@ On Tools > SafeGrd, Restore & download, open a backup from before the update, ch
 6. The code to check in the sign-in tab that opens. The page finishes connecting once you approve.
 
 == Changelog ==
+
+= 0.1.14 =
+* Large files back up and restore on hosts that stop requests after 30 seconds. A file of 16 MiB or more is stored and restored a piece at a time across several requests, so a 2 GB file that failed after three stops now finishes.
+* A database too large to read in one request is read table by table. The run, Tools > SafeGrd and the snapshot's note say so, and give a cron line that reads it in one snapshot.
+* Restore a backup taken with a customer-managed key: paste the key under Restore & download, or pass --key to wp safegrd restore, download or contents. The site deletes the key once the restore is done.
+* Restores are faster: each pack is read about once, and download links are signed in batches. Restoring 120 files took 80 reads and 22 requests to SafeGrd; it now takes 25 and 3.
+* Back up to your own bucket without Object Lock. Those backups are shown as Not locked, and stay until you or the bucket's lifecycle rules delete them.
+* A backup SafeGrd refuses (an unverified address, a replaced token or a full quota) fails at once and says what to do, instead of retrying for minutes.
+* Back up now is no longer refused for a minute after a backup finishes.
 
 = 0.1.13 =
 * Backups and restores work on MariaDB 10.6 and newer. Before, the first backup failed with "The snapshot would name … blobs this site has no record of storing", because a table the plugin keeps used a column name MariaDB reserves. MySQL sites were not affected.
@@ -206,7 +223,7 @@ On Tools > SafeGrd, Restore & download, open a backup from before the update, ch
 * A restore's progress shows at the top of Tools, SafeGrd, and survives a reload.
 * A file the restore cannot move into place stops the restore and says which.
 * Deleting the plugin removes the restore's settings and tables too.
-* Requires WordPress 6.2 or newer. Tested up to 7.1.
+* Requires WordPress 6.2 or newer. Tested up to 7.2.
 
 = 0.1.0 =
 * First release.

@@ -30,6 +30,7 @@ final class SafeGrd_Admin {
 		add_action( 'wp_ajax_safegrd_disconnect', array( __CLASS__, 'ajax_disconnect' ) );
 		add_action( 'wp_ajax_safegrd_restore_list', array( __CLASS__, 'ajax_restore_list' ) );
 		add_action( 'wp_ajax_safegrd_restore_items', array( __CLASS__, 'ajax_restore_items' ) );
+		add_action( 'wp_ajax_safegrd_restore_key', array( __CLASS__, 'ajax_restore_key' ) );
 		add_action( 'wp_ajax_safegrd_restore_start', array( __CLASS__, 'ajax_restore_start' ) );
 		add_action( 'wp_ajax_safegrd_restore_delete_copy', array( __CLASS__, 'ajax_restore_delete_copy' ) );
 		add_action( 'wp_ajax_safegrd_restore_undo', array( __CLASS__, 'ajax_restore_undo' ) );
@@ -156,7 +157,8 @@ final class SafeGrd_Admin {
 		$refusal = SafeGrd_Site::refusal();
 		echo '<div class="wrap safegrd">';
 		echo '<h1>SafeGrd Backup</h1>';
-		echo '<p class="safegrd-lede">Backs up this site\'s database and files, encrypted on this server before they leave it, to storage locked against deletion. SafeGrd test-restores the newest backup on your plan\'s schedule and records the result.</p>';
+		$last = SafeGrd_Settings::last_run();
+		echo '<p class="safegrd-lede">Backs up this site\'s database and files, encrypted on this server before they leave it, ' . ( empty( $last['unlocked'] ) ? 'to storage locked against deletion' : 'to your own bucket' ) . '. SafeGrd test-restores the newest backup on your plan\'s schedule and records the result.</p>';
 		if ( '' !== $refusal ) {
 			echo '<div class="notice notice-error inline"><p>' . esc_html( $refusal ) . '</p></div></div>';
 			return;
@@ -310,7 +312,7 @@ final class SafeGrd_Admin {
 					<summary>Moving a site to a new host or domain</summary>
 					<p class="description">Install WordPress and this plugin on the new host, connect it to the same SafeGrd account, then choose <em>All sites</em> above and restore the old site's backup with its database. The restore replaces the old address with the new one in the database, serialized data included, and renames the tables to this site's table prefix. <code>wp-config.php</code> stays this site's own.</p>
 				</details>
-				<p class="description">A backup taken with a customer-managed key restores and downloads with the safegrd command line tool and that key file. <a href="<?php echo esc_url( SafeGrd_Settings::server_url() . '/docs/surfaces/wordpress#restore' ); ?>" target="_blank" rel="noopener">How to restore</a>.</p>
+				<p class="description">To restore a backup taken with a customer-managed key, open it and paste the key. The safegrd command line tool restores it too, with the key file. <a href="<?php echo esc_url( SafeGrd_Settings::server_url() . '/docs/surfaces/wordpress#restore' ); ?>" target="_blank" rel="noopener">How to restore</a>.</p>
 			</div>
 			<div class="safegrd-card">
 				<h2>Downloads</h2>
@@ -373,7 +375,7 @@ final class SafeGrd_Admin {
 					&middot; <a href="<?php echo esc_url( SafeGrd_Settings::server_url() . '/contact' ); ?>" target="_blank" rel="noopener">Contact support</a>
 					&middot; <a href="mailto:support@safegrd.dev">support@safegrd.dev</a>
 				</p>
-				<p>Email and Slack alerts for a failed backup or test restore are set in the SafeGrd console, under <a href="<?php echo esc_url( SafeGrd_Settings::server_url() . '/dashboard#settings' ); ?>" target="_blank" rel="noopener">Settings, Alerts</a>.</p>
+				<p>Alerts for a failed backup or test restore (Slack, Microsoft Teams, Discord, PagerDuty, a webhook URL, or email on a paid plan) are set in the SafeGrd console, under <a href="<?php echo esc_url( SafeGrd_Settings::server_url() . '/dashboard#settings' ); ?>" target="_blank" rel="noopener">Settings, Alerts</a>.</p>
 				<p class="description">Support asks for these first. They hold no token or key.</p>
 				<textarea readonly rows="6" class="large-text code" id="safegrd-diagnostics"><?php echo esc_textarea( self::diagnostics() ); ?></textarea>
 				<p><button type="button" class="button" id="safegrd-copy-diagnostics">Copy diagnostics</button></p>
@@ -616,7 +618,9 @@ final class SafeGrd_Admin {
 					esc_html( size_format( (int) $run['bytes'], 1 ) ),
 					esc_html( (string) $run['seconds'] )
 				);
-				if ( ! empty( $run['retain'] ) ) {
+				if ( ! empty( $run['unlocked'] ) ) {
+					$s .= ' Not locked: your bucket has no Object Lock.';
+				} elseif ( ! empty( $run['retain'] ) ) {
 					$s .= ' Locked until ' . esc_html( substr( $run['retain'], 0, 10 ) ) . ( empty( $run['kept'] ) ? '' : ', kept until ' . esc_html( substr( $run['kept'], 0, 10 ) ) ) . '.';
 				}
 				$label = SafeGrd_Updates::label( (string) ( $run['snapshot_id'] ?? '' ) );
@@ -664,7 +668,7 @@ final class SafeGrd_Admin {
 		if ( $t && time() - $t > 2 * ( 'weekly' === SafeGrd_Scheduler::frequency() ? WEEK_IN_SECONDS : DAY_IN_SECONDS ) ) {
 			return array( 'warning', 'No backup for ' . human_time_diff( $t ) . '.', 'This site backs up ' . SafeGrd_Scheduler::frequency() . '. Check the loopback notice above, if there is one, or press Back up now.' );
 		}
-		return array( 'success', 'Protected.', 'Backed up ' . human_time_diff( $t ) . ' ago, encrypted and locked against deletion.' );
+		return array( 'success', 'Protected.', 'Backed up ' . human_time_diff( $t ) . ' ago, ' . ( empty( $run['unlocked'] ) ? 'encrypted and locked against deletion.' : 'encrypted, in your own bucket.' ) );
 	}
 
 	private static function when( $iso ) {
@@ -837,7 +841,7 @@ final class SafeGrd_Admin {
 						'size'    => size_format( (int) ( $s['encrypted_size_bytes'] ?? 0 ), 1 ),
 						'site'    => size_format( (int) ( $s['raw_size_bytes'] ?? 0 ), 1 ),
 						'kind'    => ! empty( $s['storage_kept_until'] ) ? 'Full copy' : ( 'opening' === ( $s['object_class'] ?? '' ) ? 'Full, the month\'s first' : ( 'later' === ( $s['object_class'] ?? '' ) ? 'Changes only' : '' ) ),
-						'locked'  => substr( (string) ( $s['worm_retention_until'] ?? '' ), 0, 10 ) . ( empty( $s['storage_kept_until'] ) ? '' : ', kept until ' . substr( (string) $s['storage_kept_until'], 0, 10 ) ),
+						'locked'  => 'NONE' === strtoupper( (string) ( $s['worm_mode'] ?? '' ) ) ? 'Not locked' : ( empty( $s['worm_retention_until'] ) ? '' : 'Until ' . substr( (string) $s['worm_retention_until'], 0, 10 ) ) . ( empty( $s['storage_kept_until'] ) ? '' : ', kept until ' . substr( (string) $s['storage_kept_until'], 0, 10 ) ),
 						'log'     => isset( $logs[ $s['snapshot_id'] ?? '' ] ),
 						'label'   => $labels[ $s['snapshot_id'] ?? '' ] ?? '',
 					);
@@ -895,12 +899,34 @@ final class SafeGrd_Admin {
 	 * What a backup holds, for the picker: its plugins and themes with their
 	 * versions beside this site's, and its tables.
 	 */
+	/**
+	 * A customer-managed key pasted for one backup: held, sealed, until its
+	 * restore ends, once it opens that backup.
+	 */
+	public static function ajax_restore_key() {
+		self::guard();
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- self::guard() checked the nonce.
+		$id  = isset( $_POST['snapshot'] ) ? sanitize_text_field( wp_unslash( $_POST['snapshot'] ) ) : '';
+		$key = isset( $_POST['key'] ) ? sanitize_textarea_field( wp_unslash( $_POST['key'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		$ok = SafeGrd_Restore::hold_key( $id, $key );
+		if ( is_wp_error( $ok ) ) {
+			wp_send_json_error( array( 'message' => $ok->get_error_message() ) );
+		}
+		wp_send_json_success( array( 'message' => 'The key opens this backup.' ) );
+	}
+
 	public static function ajax_restore_items() {
 		self::guard();
 		$id  = isset( $_POST['snapshot'] ) ? sanitize_text_field( wp_unslash( $_POST['snapshot'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- self::guard() checked the nonce.
 		$out = SafeGrd_Restore::contents( $id );
 		if ( is_wp_error( $out ) ) {
-			wp_send_json_error( array( 'message' => $out->get_error_message() ) );
+			wp_send_json_error(
+				array(
+					'message'   => $out->get_error_message(),
+					'needs_key' => false !== strpos( $out->get_error_message(), SafeGrd_Restore::NEEDS_KEY ),
+				)
+			);
 		}
 		foreach ( $out['tables'] as &$t ) {
 			$t['size'] = size_format( $t['bytes'], 1 );

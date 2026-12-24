@@ -267,7 +267,7 @@ final class SafeGrd_Backup {
 		$node_id = SafeGrd_Settings::get( 'node_id' );
 		$info    = $this->client->call( 'GET', '/api/v1/nodes/' . rawurlencode( $node_id ) . '/hosted' );
 		if ( is_wp_error( $info ) ) {
-			throw new SafeGrd_Exception( esc_html( 'Storage: ' . $info->get_error_message() ), 'storage' );
+			throw new SafeGrd_Exception( esc_html( 'Storage: ' . SafeGrd_Client::refusal_text( $info ) ), esc_html( SafeGrd_Client::reason_of( $info ) ) );
 		}
 		if ( ! empty( $info['warning'] ) ) {
 			$this->say( 'Warning: ' . $info['warning'] );
@@ -281,6 +281,9 @@ final class SafeGrd_Backup {
 		// Hosted storage may keep a backup past its lock: then the epoch
 		// holds that one backup, and keeps it t_mid_days from when it opened.
 		$kept  = max( $lock, strtotime( $epoch['opened_at'] ?? 'now' ) + (int) ( $epoch['t_mid_days'] ?? 0 ) * DAY_IN_SECONDS );
+		// Your own bucket without Object Lock: nothing locks the run, so it
+		// has no lock date to show.
+		$unlocked  = 'NONE' === strtoupper( (string) ( $info['worm_mode'] ?? '' ) );
 		$this->job = array(
 			'snapshot_id' => 'snap-' . gmdate( 'Ymd-His', $now ) . '-' . substr( bin2hex( random_bytes( 4 ) ), 0, 6 ),
 			'run_id'      => bin2hex( random_bytes( 16 ) ),
@@ -294,9 +297,10 @@ final class SafeGrd_Backup {
 			// for this class, which outlasts the plan's retention. This is
 			// the date to show, as the server records it; retain is when the
 			// snapshot itself expires.
-			'locked'      => $lock,
+			'locked'      => $unlocked ? null : $lock,
+			'unlocked'    => $unlocked,
 			// When hosted storage deletes it, when that is after the lock.
-			'kept'        => $kept > $lock ? $kept : null,
+			'kept'        => ! $unlocked && $kept > $lock ? $kept : null,
 			'started'     => $now,
 			'stage'       => 'database',
 			'cursor'      => null,
@@ -389,11 +393,17 @@ final class SafeGrd_Backup {
 	private function work() {
 		$this->job['slices']++;
 		if ( 'database' === $this->job['stage'] ) {
-			$this->say( 'Dumping the database' );
-			update_option( self::DOING, 'dumping the database, which has to be read in one request to stay one consistent snapshot', false );
-			// A dump a stopped slice began is done again from the start.
-			SafeGrd_Repo_Cache::forget_run( $this->job['epoch_id'], $this->job['run_id'] );
-			$this->job['db'] = ( new SafeGrd_Dumper( $this ) )->run();
+			if ( self::split( $this->job['db'] ) ) {
+				if ( ! $this->dump_split() ) {
+					return false;
+				}
+			} else {
+				$this->say( 'Dumping the database' );
+				update_option( self::DOING, 'dumping the database in one consistent snapshot', false );
+				// A dump a stopped slice began is done again from the start.
+				SafeGrd_Repo_Cache::forget_run( $this->job['epoch_id'], $this->job['run_id'] );
+				$this->job['db'] = ( new SafeGrd_Dumper( $this ) )->run();
+			}
 			foreach ( $this->job['db']['skipped'] as $s ) {
 				$this->skip( $s );
 			}
@@ -425,6 +435,68 @@ final class SafeGrd_Backup {
 
 	private function out_of_time() {
 		return $this->deadline > 0 && microtime( true ) >= $this->deadline;
+	}
+
+	/** How long a request here may run, in words. */
+	private static function request_limit() {
+		return 0 === (int) ini_get( 'max_execution_time' ) ? 'as long as the host allows' : (int) ini_get( 'max_execution_time' ) . ' seconds';
+	}
+
+	/** Whether a job's dump goes table by table across requests. */
+	private static function split( $db ) {
+		return is_array( $db ) && 'split' === ( $db['mode'] ?? '' );
+	}
+
+	/**
+	 * Reads the next tables of a dump that goes table by table, in this
+	 * request's own consistent snapshot, until the slice is up.
+	 *
+	 * @return bool Whether the dump is done.
+	 */
+	private function dump_split() {
+		$db = $this->job['db'];
+		$at = $db['i'] < count( (array) $db['names'] ) ? $db['names'][ $db['i'] ] : '';
+		$this->say( null === $db['names'] ? 'Dumping the database table by table' : 'Dumping the database from ' . $at . ( empty( $db['table']['after'] ) ? '' : ', after key ' . implode( ', ', $db['table']['after'] ) ) );
+		update_option( self::DOING, '' === $at ? 'dumping the database table by table' : 'dumping table ' . $at, false );
+		// Where this request starts, so a request the host stops can tell
+		// whether it read anything.
+		$this->job['db']['mark'] = array( $db['i'], $db['table']['after'] ?? null );
+		$this->save_job();
+		$this->job['db'] = ( new SafeGrd_Dumper( $this ) )->run_split(
+			$this->job['db'],
+			function () {
+				return $this->out_of_time();
+			},
+			function ( $s ) {
+				// The state as of the last part ended. The job is saved with
+				// the parts' rows when their pack is stored (flush_pack), so
+				// a saved state never names a part that is not.
+				$this->job['db'] = $s;
+			}
+		);
+		delete_option( self::DOING );
+		if ( empty( $this->job['db']['done'] ) ) {
+			$this->say( sprintf( 'Read %d of %d tables; the next request goes on from there', $this->job['db']['i'], count( $this->job['db']['names'] ) ) );
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Says how a dump read table by table was taken: across how many
+	 * requests, from when to when, and how to get one snapshot instead.
+	 */
+	private static function split_note( array $db ) {
+		$reads = (array) ( $db['reads'] ?? array() );
+		$first = $reads ? strtotime( $reads[0]['at'] ) : time();
+		$last  = $reads ? strtotime( $reads[ count( $reads ) - 1 ]['at'] ) : time();
+		return sprintf(
+			'The database was read table by table in %d requests, from %s to %s UTC, because this host stops a request before the whole dump is read. Its tables were read at different moments, not as one snapshot. For one consistent snapshot, back up from the host\'s cron with WP-CLI, which has no time limit: %s',
+			count( $reads ),
+			gmdate( 'H:i:s', $first ),
+			gmdate( 'H:i:s', $last ),
+			SafeGrd_Scheduler::backup_cron_line()
+		);
 	}
 
 	/**
@@ -460,7 +532,9 @@ final class SafeGrd_Backup {
 	}
 
 	public function write( $bytes ) {
-		hash_update( $this->file['hash'], $bytes );
+		if ( null !== $this->file['hash'] ) {
+			hash_update( $this->file['hash'], $bytes );
+		}
 		$this->file['size']   += strlen( $bytes );
 		$this->file['buffer'] .= $bytes;
 		while ( strlen( $this->file['buffer'] ) >= SafeGrd_Repo_Format::CHUNK ) {
@@ -469,7 +543,12 @@ final class SafeGrd_Backup {
 		}
 	}
 
-	public function end_file() {
+	/**
+	 * @param string $full The file on disk, read again for its SHA-256 when
+	 *                     the hash could not be carried over from an earlier
+	 *                     slice (PHP before 8.0).
+	 */
+	public function end_file( $full = '' ) {
 		if ( '' !== $this->file['buffer'] ) {
 			$this->store_chunk( $this->file['buffer'] );
 		}
@@ -479,7 +558,7 @@ final class SafeGrd_Backup {
 			'mtime'   => $this->file['mtime'],
 			'inode'   => $this->file['inode'],
 			'mode'    => $this->file['mode'],
-			'sha256'  => hash_final( $this->file['hash'] ),
+			'sha256'  => null === $this->file['hash'] ? (string) hash_file( 'sha256', $full ) : hash_final( $this->file['hash'] ),
 			'content' => $this->file['content'],
 		);
 		$this->job['logical'] += $this->file['size'];
@@ -753,12 +832,43 @@ final class SafeGrd_Backup {
 				$this->job['cursor']    = $rel;
 				return true;
 			}
-			if ( $size >= self::LARGE_FILE ) {
-				update_option( self::DOING, sprintf( 'reading %s (%s), which has to be read in one request', substr( $rel, 6 ), size_format( $size, 1 ) ), false );
-			}
 			$this->begin_file( $rel, $mode, $mtime, $inode );
-			$left = $size;
+			$left    = $size;
+			$partial = $this->job['partial'] ?? null;
+			unset( $this->job['partial'] );
+			if ( is_array( $partial ) && $partial['path'] === $rel && (int) $partial['size'] === $size && (int) $partial['mtime'] === $mtime && (int) $partial['inode'] === $inode && 0 === fseek( $fh, (int) $partial['offset'] ) ) {
+				// An earlier slice stored this file up to offset: go on from
+				// there. Its chunks are stored, and its hash goes on from the
+				// state that slice saved, or is read again at the end.
+				$this->file['size']    = (int) $partial['offset'];
+				$this->file['content'] = $partial['content'];
+				$this->file['hash']    = self::hash_thaw( $partial['hash'] );
+				$left                 -= (int) $partial['offset'];
+			}
+			$from = $left;
+			if ( $size >= self::LARGE_FILE ) {
+				update_option( self::DOING, sprintf( 'reading %s (%s) from %s on', substr( $rel, 6 ), size_format( $size, 1 ), size_format( $size - $left, 1 ) ), false );
+			}
 			while ( $left > 0 ) {
+				// A large file is stored a chunk at a time and may be left
+				// part way, at a chunk's end, for the next slice to finish.
+				if ( $size >= self::LARGE_FILE && '' === $this->file['buffer'] && $left < $from && $this->out_of_time() ) {
+					$this->checkpoint();
+					$this->job['partial'] = array(
+						'path'    => $rel,
+						'size'    => $size,
+						'mtime'   => $mtime,
+						'inode'   => $inode,
+						'offset'  => $this->file['size'],
+						'content' => $this->file['content'],
+						'hash'    => self::hash_freeze( $this->file['hash'] ),
+					);
+					$this->save_job();
+					fclose( $fh ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+					$this->file = null;
+					$this->say( sprintf( 'Stored %s of %s, %s; the next slice goes on from there', size_format( $size - $left, 1 ), substr( $rel, 6 ), size_format( $size, 1 ) ) );
+					return false;
+				}
 				$buf = fread( $fh, min( self::READ_BYTES, $left ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
 				if ( false === $buf || '' === $buf ) {
 					// Shorter than it was a moment ago: what was read is what
@@ -770,7 +880,7 @@ final class SafeGrd_Backup {
 				$left -= strlen( $buf );
 			}
 			fclose( $fh ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
-			$this->end_file();
+			$this->end_file( $full );
 			if ( $size >= self::LARGE_FILE ) {
 				delete_option( self::DOING );
 			}
@@ -786,6 +896,26 @@ final class SafeGrd_Backup {
 		 */
 		do_action( 'safegrd_file_stored', $rel );
 		return true;
+	}
+
+	/**
+	 * A hash under way, as text a slice can save; hash_thaw() takes it back.
+	 * PHP before 8.0 cannot serialize one: then null, and the file is read
+	 * again for its hash.
+	 */
+	public static function hash_freeze( $ctx ) {
+		if ( null === $ctx || PHP_VERSION_ID < 80000 ) {
+			return null;
+		}
+		return base64_encode( serialize( $ctx ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize,WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- a HashContext, saved between slices.
+	}
+
+	public static function hash_thaw( $saved ) {
+		if ( ! is_string( $saved ) || '' === $saved ) {
+			return null;
+		}
+		$ctx = unserialize( base64_decode( $saved ), array( 'allowed_classes' => array( 'HashContext' ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize,WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- the HashContext an earlier slice saved, and nothing else.
+		return $ctx instanceof HashContext ? $ctx : null;
 	}
 
 	// --- finishing --------------------------------------------------------
@@ -863,6 +993,17 @@ final class SafeGrd_Backup {
 			'total_containers' => count( $table_stats ),
 			'wordpress'        => $wordpress,
 		);
+		if ( self::split( $db ) ) {
+			$reads         = (array) $db['reads'];
+			$meta['notes'] = array(
+				'database' => sprintf(
+					'read table by table in %d requests, %s to %s UTC, not as one snapshot',
+					count( $reads ),
+					gmdate( 'H:i:s', strtotime( $reads[0]['at'] ) ),
+					gmdate( 'H:i:s', strtotime( $reads[ count( $reads ) - 1 ]['at'] ) )
+				),
+			);
+		}
 		// The trees' files, first, so the manifest can say what each part holds.
 		$rows = SafeGrd_Repo_Cache::run_files( $job['epoch_id'], $job['run_id'] );
 
@@ -871,6 +1012,11 @@ final class SafeGrd_Backup {
 		// The server is sent $meta without it.
 		$manifest               = $meta;
 		$manifest['components'] = self::components( $rows, $db );
+		if ( self::split( $db ) ) {
+			// Which tables, and which keys of them, each request read, and
+			// when: each request read its own consistent snapshot.
+			$manifest['database_reads'] = $db['reads'];
+		}
 		$this->put_file( 'manifest.json', SafeGrd_Repo_Format::json( $manifest ) );
 		$this->checkpoint();
 		$rows = SafeGrd_Repo_Cache::run_files( $job['epoch_id'], $job['run_id'] );
@@ -1018,7 +1164,7 @@ final class SafeGrd_Backup {
 				'encrypted_sha256'     => '',
 				'storage_uri'          => $job['storage_uri'],
 				'worm_mode'            => $job['worm_mode'],
-				'worm_retention_until' => SafeGrd_Repo_Format::rfc3339( $job['locked'] ?? $job['retain'] ),
+				'worm_retention_until' => empty( $job['unlocked'] ) ? SafeGrd_Repo_Format::rfc3339( $job['locked'] ?? $job['retain'] ) : null,
 				'duration_ms'          => ( $now - $job['started'] ) * 1000,
 				'format'               => 'repo-v1',
 				'epoch_id'             => $job['epoch_id'],
@@ -1039,17 +1185,22 @@ final class SafeGrd_Backup {
 		SafeGrd_Repo_Cache::mark_committed( $job['epoch_id'], $job['run_id'] );
 
 		$message = '';
-		$rec     = $this->client->call( 'POST', '/api/v1/snapshots', $meta );
+		if ( self::split( $db ) ) {
+			$message = self::split_note( $db );
+			$this->say( 'Warning: ' . $message );
+		}
+		$rec = $this->client->call( 'POST', '/api/v1/snapshots', $meta );
 		if ( is_wp_error( $rec ) ) {
 			// The backup is stored and restorable; the console just does not
 			// know about it, and so never test-restores it. Said on every
 			// surface the run is shown, and sent again when that may help.
-			$message = 'Stored, but the server did not record it: ' . $rec->get_error_message();
+			$failed = 'Stored, but the server did not record it: ' . $rec->get_error_message();
 			if ( self::worth_resending( $rec ) ) {
 				self::keep_unsent( $meta );
-				$message .= ' The record is sent again with the next backup.';
+				$failed .= ' The record is sent again with the next backup.';
 			}
-			$this->say( 'Warning: ' . $message );
+			$this->say( 'Warning: ' . $failed );
+			$message = trim( $failed . ' ' . $message );
 		}
 		$this->heartbeat( $job['snapshot_id'], '' );
 		return array(
@@ -1064,11 +1215,13 @@ final class SafeGrd_Backup {
 			'tables'      => count( $table_stats ),
 			'rows'        => $rows_total,
 			'files'       => $job['files'],
-			'retain'      => SafeGrd_Repo_Format::rfc3339( $job['locked'] ?? $job['retain'] ),
+			'retain'      => empty( $job['unlocked'] ) ? SafeGrd_Repo_Format::rfc3339( $job['locked'] ?? $job['retain'] ) : '',
 			'kept'        => empty( $job['kept'] ) ? '' : SafeGrd_Repo_Format::rfc3339( $job['kept'] ),
+			'unlocked'    => ! empty( $job['unlocked'] ),
 			'class'       => $job['class'],
 			'skipped'     => $job['skipped'],
 			'message'     => $message,
+			'split_note'  => self::split( $db ) ? self::split_note( $db ) : '',
 			'label'       => (string) ( $job['label'] ?? '' ),
 			'peak_memory' => memory_get_peak_usage( true ),
 		);
@@ -1245,7 +1398,7 @@ final class SafeGrd_Backup {
 			// The last run's "did not record it" is no longer true.
 			$last = SafeGrd_Settings::last_run();
 			if ( ( $last['snapshot_id'] ?? '' ) === $id && 0 === strpos( (string) ( $last['message'] ?? '' ), 'Stored, but the server did not record it' ) ) {
-				$last['message'] = '';
+				$last['message'] = (string) ( $last['split_note'] ?? '' );
 				SafeGrd_Settings::record_run( $last );
 			}
 		}
@@ -1284,20 +1437,30 @@ final class SafeGrd_Backup {
 		if ( SafeGrd_Settings::connected() ) {
 			$this->client = $this->client ? $this->client : SafeGrd_Client::for_site();
 			$now          = gmdate( 'Y-m-d\TH:i:s\Z' );
-			$rec          = $this->client->call(
-				'POST',
-				'/api/v1/snapshots',
-				array(
-					'snapshot_id'    => $snapshot_id ? $snapshot_id : 'snap-' . gmdate( 'Ymd-His' ) . '-' . substr( bin2hex( random_bytes( 4 ) ), 0, 6 ),
-					'node_id'        => SafeGrd_Settings::get( 'node_id' ),
-					'surface_type'   => 'wordpress',
-					'status'         => 'failed',
-					'error_message'  => $message,
-					'failure_reason' => $reason,
-					'created_at'     => $now,
-					'completed_at'   => $now,
-				)
+			$failed       = array(
+				'snapshot_id'    => $snapshot_id ? $snapshot_id : 'snap-' . gmdate( 'Ymd-His' ) . '-' . substr( bin2hex( random_bytes( 4 ) ), 0, 6 ),
+				'node_id'        => SafeGrd_Settings::get( 'node_id' ),
+				'surface_type'   => 'wordpress',
+				'status'         => 'failed',
+				'error_message'  => $message,
+				'failure_reason' => $reason,
+				'created_at'     => $now,
+				'completed_at'   => $now,
 			);
+			// A run that failed while finishing may have stored its snapshot's
+			// objects, which stay locked: the record says where, and until
+			// when, so the console does not call it a run that stored nothing.
+			if ( is_array( $this->job ) && ! empty( $this->job['finishing'] ) && ! empty( $this->job['storage_uri'] ) ) {
+				$failed['storage_uri']          = $this->job['storage_uri'];
+				$failed['epoch_id']             = $this->job['epoch_id'];
+				$failed['object_class']         = $this->job['class'];
+				$failed['format']               = 'repo-v1';
+				$failed['worm_mode']            = $this->job['worm_mode'];
+				if ( empty( $this->job['unlocked'] ) ) {
+					$failed['worm_retention_until'] = SafeGrd_Repo_Format::rfc3339( $this->job['locked'] ?? $this->job['retain'] );
+				}
+			}
+			$rec = $this->client->call( 'POST', '/api/v1/snapshots', $failed );
 			if ( is_wp_error( $rec ) ) {
 				$run['message'] .= ' The server was not told either: ' . $rec->get_error_message();
 				$this->say( 'Warning: the server was not told of this failure: ' . $rec->get_error_message() );
@@ -1316,7 +1479,39 @@ final class SafeGrd_Backup {
 	 * @throws SafeGrd_Exception When the run has to fail.
 	 */
 	private function note_death() {
-		$at = $this->job['stage'] . '|' . (string) $this->job['cursor'] . '|' . ( empty( $this->job['finishing'] ) ? '' : 'finish' );
+		if ( 'database' === $this->job['stage'] && ! self::split( $this->job['db'] ?? null ) ) {
+			// The dump did not fit in one request. It goes on table by table,
+			// each request in a consistent snapshot of its own; the parts the
+			// stopped request stored are read again.
+			SafeGrd_Repo_Cache::forget_run( $this->job['epoch_id'], $this->job['run_id'] );
+			$this->job['db'] = SafeGrd_Dumper::split_state();
+			delete_option( self::DOING );
+			$this->save_job();
+			$this->say(
+				sprintf(
+					'Warning: the host stopped the request dumping the database before it finished (a request here may run %s). The dump goes on table by table across requests, so its tables are read at different moments. For one consistent snapshot, back up from the host\'s cron with WP-CLI, which has no time limit: %s',
+					self::request_limit(),
+					SafeGrd_Scheduler::backup_cron_line()
+				)
+			);
+			return;
+		}
+		$split = 'database' === $this->job['stage'] ? $this->job['db'] : null;
+		if ( $split ) {
+			// A request that read nothing before the host stopped it reads
+			// smaller pages next time.
+			$here = array( $split['i'], $split['table']['after'] ?? null );
+			if ( ( $split['mark'] ?? null ) === $here && ! empty( $split['table']['key'] ) && $split['batch'] > 1 ) {
+				$this->job['db']['batch'] = max( 1, intdiv( (int) $split['batch'], 4 ) );
+				$this->save_job();
+				$this->say( sprintf( 'Warning: the host stopped a request that read nothing of %s. The next reads %d rows a page.', $split['names'][ $split['i'] ], $this->job['db']['batch'] ) );
+				return;
+			}
+		}
+		$at = $this->job['stage'] . '|' . (string) $this->job['cursor'] . '|' . (string) ( $this->job['partial']['offset'] ?? '' ) . '|' . ( empty( $this->job['finishing'] ) ? '' : 'finish' );
+		if ( $split ) {
+			$at .= '|' . wp_json_encode( array( $split['i'], $split['table']['after'] ?? null, $split['batch'] ) );
+		}
 		if ( ( $this->job['died_at'] ?? '' ) === $at ) {
 			$this->job['deaths'] = (int) ( $this->job['deaths'] ?? 0 ) + 1;
 		} else {
@@ -1331,13 +1526,19 @@ final class SafeGrd_Backup {
 		$this->say( sprintf( 'Warning: the host stopped the last slice before it finished, while %s (%d of %d times at this point).', $doing, $this->job['deaths'], self::DEATHS ) );
 		if ( $this->job['deaths'] >= self::DEATHS ) {
 			delete_option( self::DOING );
+			$why = '';
+			if ( $split && isset( $split['names'][ $split['i'] ] ) && empty( $split['table']['key'] ) && null !== $split['table'] ) {
+				$why = sprintf( ' %s has no primary key, so it is read whole in one request.', $split['names'][ $split['i'] ] );
+			}
 			throw new SafeGrd_Exception(
 				esc_html(
 					sprintf(
-						'The host stopped the backup %d times at the same point, while %s. A request here may run %s. Run the backup from the server\'s cron, where PHP has no time limit: wp safegrd backup.',
+						'The host stopped the backup %d times at the same point, while %s.%s A request here may run %s. Back up from the host\'s cron with WP-CLI, where PHP has no time limit: %s',
 						$this->job['deaths'],
 						$doing,
-						0 === (int) ini_get( 'max_execution_time' ) ? 'as long as the host allows' : (int) ini_get( 'max_execution_time' ) . ' seconds'
+						$why,
+						self::request_limit(),
+						SafeGrd_Scheduler::backup_cron_line()
 					)
 				),
 				'other'
@@ -1421,12 +1622,13 @@ final class SafeGrd_Backup {
 		if ( ! empty( $info['bucket'] ) ) {
 			// The project's own bucket: SafeGrd signs each request with the
 			// key it holds for it, and meters none of it.
+			$held = 'SafeGrd holds this bucket\'s key, encrypted, and uses it only to sign this site\'s uploads and reads, so the site holds no storage key.';
+			$mode = strtoupper( (string) ( $info['worm_mode'] ?? 'COMPLIANCE' ) );
 			return array(
 				'line'    => 'Your own bucket, ' . $info['bucket'],
-				'where'   => sprintf(
-					'Object Lock in %s mode keeps each backup until its date. SafeGrd holds this bucket\'s key, encrypted, and uses it only to sign this site\'s uploads and reads, so the site holds no storage key.',
-					strtolower( (string) ( $info['worm_mode'] ?? 'compliance' ) )
-				),
+				'where'   => 'NONE' === $mode
+					? 'You set this bucket up without Object Lock, so backups stay in it until you or its lifecycle rules delete them. ' . $held
+					: sprintf( 'Object Lock in %s mode keeps each backup until its date. %s', strtolower( $mode ), $held ),
 				'warning' => $warning,
 				'used'    => 0,
 				'quota'   => 0,

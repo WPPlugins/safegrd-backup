@@ -32,6 +32,15 @@ final class SafeGrd_Restore {
 	const OUT_BUFFER = 8388608;
 	/** Rows of a table rewritten per query when the site URL changes. */
 	const URL_BATCH = 200;
+	/**
+	 * A customer-managed key pasted to restore one backup: sealed with this
+	 * site's own salts, kept until that restore ends, or an hour when none
+	 * starts. Never in a backup: the dump leaves safegrd_ options out.
+	 */
+	const HELD_KEY = 'safegrd_restore_key';
+	const HELD_KEY_TTL = HOUR_IN_SECONDS;
+	/** Bytes of files fetched ahead of writing them, at most. */
+	const PREFETCH_BYTES = 25165824;
 	/** The mode of files the plugin writes beside the site's own. */
 	const FILE_MODE = 0644;
 
@@ -398,7 +407,7 @@ final class SafeGrd_Restore {
 	 * @throws SafeGrd_Exception When the restore has to fail.
 	 */
 	private function note_death() {
-		$at = implode( '|', array( $this->job['stage'], (int) $this->job['part'], (int) $this->job['seq'], (int) $this->job['table'] ) );
+		$at = implode( '|', array( $this->job['stage'], (int) $this->job['part'], (int) $this->job['seq'], (int) $this->job['table'], (int) ( $this->job['partial']['blobs'] ?? 0 ) ) );
 		if ( ( $this->job['died_at'] ?? '' ) === $at ) {
 			$this->job['deaths'] = (int) ( $this->job['deaths'] ?? 0 ) + 1;
 		} else {
@@ -440,13 +449,105 @@ final class SafeGrd_Restore {
 
 	// --- plan ---------------------------------------------------------------
 
+	/** Said when SafeGrd holds no key for a backup; the Tools page asks for the key on it. */
+	const NEEDS_KEY = 'This backup was taken with a customer-managed key, which SafeGrd does not hold. Open it under Tools, SafeGrd, Restore and paste the key, or pass --key to wp safegrd restore.';
+
+	/** A key given for this request only (hold_key() checking it), else ''. */
+	private $key = '';
+
+	/**
+	 * Holds a customer-managed key for restoring one backup, once it opens
+	 * that backup.
+	 *
+	 * @param string $snapshot_id The backup.
+	 * @param string $text        The key, or a key file's text: the AGE-SECRET-KEY-1 line is taken.
+	 * @return true|WP_Error
+	 */
+	public static function hold_key( $snapshot_id, $text ) {
+		if ( ! preg_match( '/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/', (string) $snapshot_id ) ) {
+			return new WP_Error( 'safegrd_restore', 'That is not a snapshot id.' );
+		}
+		if ( ! preg_match( '/AGE-SECRET-KEY-1[0-9A-Z]+/', strtoupper( (string) $text ), $m ) ) {
+			return new WP_Error( 'safegrd_restore', 'That is not an age key. The key starts AGE-SECRET-KEY-1.' );
+		}
+		try {
+			list( $hrp, $secret ) = SafeGrd_Bech32::decode( $m[0] );
+			if ( 'age-secret-key-' !== $hrp || 32 !== strlen( $secret ) ) {
+				throw new InvalidArgumentException( 'not an X25519 identity' );
+			}
+		} catch ( InvalidArgumentException $e ) {
+			return new WP_Error( 'safegrd_restore', 'That is not an age key: ' . $e->getMessage() . '.' );
+		}
+		try {
+			$check         = new self();
+			$check->client = SafeGrd_Client::for_site();
+			$check->job    = array( 'snapshot_id' => $snapshot_id );
+			$check->key    = $m[0];
+			$check->open_snapshot( true );
+		} catch ( Throwable $e ) {
+			return new WP_Error( 'safegrd_restore', sprintf( 'This key does not open %s: %s', $snapshot_id, SafeGrd_Exception::text( $e ) ) );
+		}
+		$nonce = random_bytes( SODIUM_CRYPTO_SECRETBOX_NONCEBYTES );
+		update_option(
+			self::HELD_KEY,
+			array(
+				'snapshot_id' => $snapshot_id,
+				'sealed'      => base64_encode( $nonce . sodium_crypto_secretbox( $m[0], $nonce, self::key_seal() ) ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- sealed bytes stored as text.
+				'until'       => time() + self::HELD_KEY_TTL,
+			),
+			false
+		);
+		return true;
+	}
+
+	/** Whether a key is held for this backup. */
+	public static function holds_key( $snapshot_id ) {
+		return '' !== self::held_key( $snapshot_id );
+	}
+
+	/** The held key of this backup, or '' when none is, or it lapsed. */
+	private static function held_key( $snapshot_id ) {
+		$held = get_option( self::HELD_KEY, null );
+		if ( ! is_array( $held ) || ( $held['snapshot_id'] ?? '' ) !== $snapshot_id ) {
+			return '';
+		}
+		$job = self::job();
+		if ( (int) ( $held['until'] ?? 0 ) < time() && ! ( $job && $job['snapshot_id'] === $snapshot_id ) ) {
+			self::forget_key();
+			return '';
+		}
+		$raw = base64_decode( (string) $held['sealed'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- sealed bytes stored as text.
+		if ( false === $raw || strlen( $raw ) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ) {
+			return '';
+		}
+		$key = sodium_crypto_secretbox_open( substr( $raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), substr( $raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES ), self::key_seal() );
+		return false === $key ? '' : $key;
+	}
+
+	/** Deletes a held key: the restore it was for has ended. */
+	public static function forget_key() {
+		delete_option( self::HELD_KEY );
+	}
+
+	/** The key a held key is sealed with, from this site's salts in wp-config.php. */
+	private static function key_seal() {
+		return sodium_crypto_generichash( wp_salt( 'auth' ) . '|safegrd-restore-key', '', SODIUM_CRYPTO_SECRETBOX_KEYBYTES );
+	}
+
 	/** The key SafeGrd releases for the snapshot, to this site's token. Never stored. */
 	private function identity() {
+		if ( '' !== $this->key ) {
+			return $this->key;
+		}
+		$held = self::held_key( $this->job['snapshot_id'] );
+		if ( '' !== $held ) {
+			return $held;
+		}
 		$r = $this->client->call( 'GET', '/api/v1/nodes/' . rawurlencode( SafeGrd_Settings::get( 'node_id' ) ) . '/identity?snapshot=' . rawurlencode( $this->job['snapshot_id'] ), null, 30 );
 		if ( is_wp_error( $r ) ) {
 			$status = (int) ( $r->get_error_data()['status'] ?? 0 );
 			if ( 404 === $status ) {
-				throw new SafeGrd_Exception( esc_html( 'SafeGrd does not hold the key of this backup: it was taken with a customer-managed key. Restore it with the safegrd command line tool and that key file.' ), 'other' );
+				throw new SafeGrd_Exception( esc_html( self::NEEDS_KEY ), 'other' );
 			}
 			throw new SafeGrd_Exception( esc_html( 'SafeGrd did not release the key of this backup: ' . $r->get_error_message() ), 'storage' );
 		}
@@ -891,6 +992,7 @@ final class SafeGrd_Restore {
 		if ( 0 === $this->job['part'] && 0 === $this->job['offset'] ) {
 			$this->say( 'Loading the database into new tables' );
 		}
+		$ahead = array();
 		while ( $this->job['part'] < $this->job['parts'] ) {
 			$row     = $this->row( $this->job['part'] );
 			$content = '' === $row['content'] ? array() : explode( ',', $row['content'] );
@@ -898,11 +1000,18 @@ final class SafeGrd_Restore {
 			$pos     = 0; // bytes of the part before the buffer
 			$buf     = '';
 			$hash    = 0 === $skip ? hash_init( 'sha256' ) : null;
-			foreach ( $content as $id ) {
+			foreach ( $content as $k => $id ) {
 				$len = $this->reader->index()[ $id ][3];
 				if ( $pos + $len <= $skip ) {
 					$pos += $len; // loaded by an earlier slice
 					continue;
+				}
+				// A few blobs at a time, with the rest of their pack: the
+				// parts of the dump sit side by side in the same packs.
+				if ( ! isset( $ahead[ $id ] ) ) {
+					$next  = array_slice( $content, $k, 6 );
+					$ahead = array_flip( $next );
+					$this->reader->prefetch( $next );
 				}
 				$chunk = $this->reader->blob( $id );
 				if ( $hash ) {
@@ -1494,18 +1603,46 @@ final class SafeGrd_Restore {
 				}
 				unset( $data );
 			} else {
-				// Larger than this request may hold: one blob at a time.
-				$fh = SafeGrd_Stream::create( $dst );
+				// Larger than this request may hold: one blob at a time, and
+				// across slices when it takes longer than one. An earlier
+				// slice's part stays, cut back to what it saved.
+				$from    = 0;
+				$partial = $this->job['partial'] ?? null;
+				unset( $this->job['partial'] );
+				if ( is_array( $partial ) && (int) $partial['seq'] === (int) $this->job['seq'] && self::fs()->exists( $dst ) ) {
+					SafeGrd_Stream::cut( $dst, (int) $partial['bytes'] );
+					$fh   = SafeGrd_Stream::append( $dst );
+					$h    = SafeGrd_Backup::hash_thaw( $partial['hash'] );
+					$from = (int) $partial['blobs'];
+				} else {
+					$fh = SafeGrd_Stream::create( $dst );
+				}
 				try {
-					foreach ( $ids as $id ) {
-						$chunk = $this->reader->blob( $id );
-						hash_update( $h, $chunk );
+					for ( $i = $from; $i < count( $ids ); $i++ ) {
+						if ( $i > $from && $this->out_of_time() ) {
+							$this->job['partial'] = array(
+								'seq'   => (int) $this->job['seq'],
+								'blobs' => $i,
+								'bytes' => $fh->written(),
+								'hash'  => SafeGrd_Backup::hash_freeze( $h ),
+							);
+							$this->say( sprintf( 'Wrote %d of %d parts of %s; the next slice goes on from there', $i, count( $ids ), substr( $row['path'], 6 ) ) );
+							return false;
+						}
+						if ( 0 === ( $i - $from ) % 6 ) {
+							$deadline = $this->deadline > 0 ? microtime( true ) + ( $this->deadline - microtime( true ) ) / 2 : 0;
+							$this->reader->prefetch( array_slice( $ids, $i, 6 ), $deadline );
+						}
+						$chunk = $this->reader->blob( $ids[ $i ] );
+						if ( null !== $h ) {
+							hash_update( $h, $chunk );
+						}
 						$fh->write( $chunk );
 					}
 				} finally {
 					$fh->close();
 				}
-				if ( hash_final( $h ) !== $row['sha256'] ) {
+				if ( ( null === $h ? hash_file( 'sha256', $dst ) : hash_final( $h ) ) !== $row['sha256'] ) {
 					throw new SafeGrd_Exception( esc_html( $row['path'] . ' does not match its SHA-256. Nothing was restored.' ), 'other' );
 				}
 				self::fs()->chmod( $dst, $mode ); // a mode the host refuses is not worth failing for
@@ -1527,8 +1664,18 @@ final class SafeGrd_Restore {
 		$ids   = array();
 		$bytes = 0;
 		$end   = $seq;
-		for ( ; $end < $last && $end - $seq < 300 && $bytes < 25165824; $end++ ) {
+		for ( ; $end < $last && $end - $seq < 300 && $bytes < self::PREFETCH_BYTES; $end++ ) {
 			$row = $this->row( $end );
+			if ( (int) $row['size'] > self::PREFETCH_BYTES ) {
+				// A file larger than one fetch ahead is fetched as it is
+				// written, a few blobs at a time (write_files()): fetched
+				// here whole, it filled the memory of the request.
+				if ( $end > $seq ) {
+					break;
+				}
+				$end++;
+				break;
+			}
 			if ( '' !== $row['content'] ) {
 				$ids = array_merge( $ids, explode( ',', $row['content'] ) );
 			}
@@ -1570,6 +1717,9 @@ final class SafeGrd_Restore {
 
 		if ( 'swap' === $this->job['stage'] ) {
 			$this->say( 'Swapping the restored site in' );
+			// Everything is read: a key held for this restore goes now, so
+			// the options table set aside by the swap does not keep it.
+			self::forget_key();
 			// Before anything changes: every directory the swap moves must be one
 			// PHP can move. One it cannot would stop the swap half way.
 			$this->check_movable( $content );
@@ -1823,6 +1973,7 @@ final class SafeGrd_Restore {
 			}
 		}
 		delete_option( self::JOB );
+		self::forget_key();
 		delete_option( self::FAILED );
 		update_option( self::LAST, $last, false );
 		self::drop_tables();
@@ -2040,6 +2191,7 @@ final class SafeGrd_Restore {
 		update_option( self::DOWNLOADS, $downloads, false );
 		wp_schedule_single_event( time() + self::DOWNLOAD_TTL + 60, 'safegrd_expire_downloads' );
 		delete_option( self::JOB );
+		self::forget_key();
 		self::drop_tables();
 		$this->say( sprintf( 'Ready: %s, %s. It is deleted from this server %s.', $this->job['out_name'], size_format( (int) filesize( $path ), 1 ), wp_date( 'Y-m-d H:i', time() + self::DOWNLOAD_TTL ) ) );
 		SafeGrd_Log::finish( 'restore-' . $this->job['id'], 'download', $this->job['snapshot_id'], 'ready' );
@@ -2138,6 +2290,7 @@ final class SafeGrd_Restore {
 			SafeGrd_Log::finish( 'restore-' . $job['id'], $download ? 'download' : 'restore', $job['snapshot_id'], 'failed' );
 		}
 		delete_option( self::JOB );
+		self::forget_key();
 		if ( $download ) {
 			SafeGrd_Scheduler::continue_cancel();
 			self::rmdir( self::downloads_dir() . '/' . $job['out_dir'] );
